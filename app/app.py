@@ -1,136 +1,116 @@
-import os, sqlite3, time, re
-from flask import Flask, request, redirect, url_for, render_template_string, session, g, abort
-
-FLAG = os.environ.get("FLAG", "FLAG{volcano_advanced_blind_sql}")
+import os, base64, secrets, time
+from flask import Flask, request, render_template_string, session, jsonify, abort
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-in-prod")
 
-DB_PATH = "app.db"
+FLAG = os.environ.get("FLAG", "FLAG{not_set}")
 
+# صفحة الدخول + منطق جلب الفلاج بعد النجاح عبر API محمية
 LOGIN_HTML = """
-<!doctype html><title>Shadow Login</title>
-<h2>Shadow Login</h2>
-<form method="post">
-  <input name="username" placeholder="username"><br>
-  <input name="password" placeholder="password" type="password"><br>
-  <button>Login</button>
-</form>
-<p>{{msg}}</p>
-<hr>
-<small>Tip: Admin dashboard available at /admin</small>
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Shadow Login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 700px; margin: 40px auto; }
+    input, button { padding: 8px 10px; margin: 6px 0; }
+    .ok { color: #2e7d32; }
+    .err { color: #c62828; }
+    pre { background:#111;color:#0f0;padding:10px;border-radius:8px;display:none; }
+  </style>
+</head>
+<body>
+  <h1>Shadow Login</h1>
+  <form method="POST">
+    <label>Username</label><br>
+    <input type="text" name="username" required><br>
+    <label>Password</label><br>
+    <input type="password" name="password" required><br>
+    <button>Login</button>
+  </form>
+
+  {% if status == "ok" %}
+    <p class="ok">Login successful! A secret will be retrieved…</p>
+    <pre id="flagbox"></pre>
+    <script>
+      // Nonce ووقت انتهاء بسيط — يتم حقنه فقط بعد تسجيل الدخول
+      const NONCE = "{{ nonce }}";
+      const EXP = {{ exp }}; // unix time
+
+      async function getSecret() {
+        try {
+          // تحقق وقتي بسيط على الفرونت (الحماية الحقيقية على السيرفر)
+          if (Date.now()/1000 > EXP) { console.warn("nonce expired"); return; }
+          const r = await fetch("/api/flag", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Nonce": NONCE
+            },
+            body: JSON.stringify({ t: Date.now() })
+          });
+          if (!r.ok) { console.warn("request blocked"); return; }
+          const data = await r.json();
+          // السيرفر يرجّع Base64 — نفك الترميز هنا
+          const txt = atob(data.b64);
+          const box = document.getElementById("flagbox");
+          box.style.display = "block";
+          box.textContent = txt;
+        } catch(e){ console.error(e); }
+      }
+      getSecret();
+    </script>
+  {% elif status == "err" %}
+    <p class="err">Invalid username or password</p>
+  {% endif %}
+
+  <hr>
+  <small>Tip: Admin dashboard? Not this time. Look closer.</small>
+</body>
+</html>
 """
-
-ADMIN_HTML = """
-<!doctype html><title>Admin</title>
-<h2>Admin Dashboard</h2>
-<p>User: {{user}}</p>
-{% if is_admin %}
-  <p><a href="/admin/flag">Get Flag</a></p>
-{% else %}
-  <p>You're not admin.</p>
-{% endif %}
-"""
-
-def get_db():
-    if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH, check_same_thread=False)
-        g.db.row_factory = sqlite3.Row
-    return g.db
-
-@app.teardown_appcontext
-def close_db(exc):
-    db = g.pop("db", None)
-    if db is not None:
-        db.close()
-
-def init_db():
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""CREATE TABLE IF NOT EXISTS users(
-        id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, is_admin INTEGER
-    )""")
-    cur.execute("DELETE FROM users")
-    cur.executemany("INSERT INTO users(username,password,is_admin) VALUES(?,?,?)", [
-        ("guest","guest",0),
-        ("tester","test123",0),
-        ("admin","super_strong_password_you_wont_guess",1),
-    ])
-    db.commit()
-
-# Initialize DB at startup
-with app.app_context():
-    init_db()
-
-# --- naive WAF ---
-BAD_PATTERNS = [
-    r"(--|/\*|\*/|;)",
-    r"\bunion\b", r"\bselect\b", r"\binsert\b", r"\bupdate\b", r"\bdelete\b",
-    r"\bsleep\b", r"\battach\b", r"\bpragma\b"
-]
-bad_re = re.compile("|".join(BAD_PATTERNS), flags=re.IGNORECASE)
-
-def blocked(payload: str) -> bool:
-    return bool(bad_re.search(payload or ""))
 
 @app.route("/", methods=["GET", "POST"])
-def login():
-    msg = ""
+def index():
+    status = None
+    nonce = ""
+    exp = 0
     if request.method == "POST":
         u = request.form.get("username","")
         p = request.form.get("password","")
-        if blocked(u) or blocked(p):
-            msg = "Blocked by filter!"
+
+        # شرط نجاح بسيط (بدّله لاحقًا بثغرة/تحققك الخاص)
+        if u == "admin" and p == "shadowpass":
+            # فعِّل الجلسة للمستخدم وولّد Nonce قصير العمر
+            session["auth"] = True
+            nonce = secrets.token_urlsafe(16)
+            exp = int(time.time()) + 60  # صالح لمدة 60 ثانية
+            session["nonce"] = nonce
+            session["nonce_exp"] = exp
+            status = "ok"
         else:
-            q = f"SELECT id, username, is_admin FROM users WHERE username='{u}' AND password='{p}'"
-            try:
-                rows = get_db().execute(q).fetchall()
-            except Exception:
-                rows = []
-                msg = "DB error"
+            status = "err"
 
-            if rows:
-                session["uid"] = rows[0]["id"]
-                return redirect(url_for("admin"))
-            else:
-                msg = "Invalid. Try harder."
-    return render_template_string(LOGIN_HTML, msg=msg)
+    return render_template_string(LOGIN_HTML, status=status, nonce=nonce, exp=exp)
 
-@app.route("/probe")
-def probe():
-    cond = request.args.get("q","")
-    time_based = request.args.get("t","0") == "1"
+@app.route("/api/flag", methods=["POST"])
+def api_flag():
+    # الحماية الأساسية: لازم جلسة صالحة + Nonce يطابق ومش منتهي
+    if not session.get("auth"):
+        abort(401)
 
-    if blocked(cond):
-        return "BLOCK"
+    client_nonce = request.headers.get("X-Nonce", "")
+    server_nonce = session.get("nonce", "")
+    exp = session.get("nonce_exp", 0)
 
-    q = f"SELECT 1 FROM users WHERE username='admin' AND ({cond}) LIMIT 1"
-    try:
-        row = get_db().execute(q).fetchone()
-    except Exception:
-        row = None
+    if not client_nonce or client_nonce != server_nonce or time.time() > exp:
+        abort(403)
 
-    if time_based and row:
-        time.sleep(1.5)
-    return "1" if row else "0"
-
-@app.route("/admin")
-def admin():
-    uid = session.get("uid")
-    if not uid:
-        return redirect(url_for("login"))
-    row = get_db().execute("SELECT username,is_admin FROM users WHERE id=?", (uid,)).fetchone()
-    return render_template_string(ADMIN_HTML, user=row["username"], is_admin=bool(row["is_admin"]))
-
-@app.route("/admin/flag")
-def admin_flag():
-    uid = session.get("uid")
-    if not uid:
-        return redirect(url_for("login"))
-    row = get_db().execute("SELECT is_admin FROM users WHERE id=?", (uid,)).fetchone()
-    if row and row["is_admin"] == 1:
-        return FLAG
-    abort(403)
+    # رجّع الفلاج Base64 عشان ما يظهر نصيًا بالـ Network preview بسهولة
+    b64 = base64.b64encode(FLAG.encode()).decode()
+    return jsonify({"b64": b64})
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
